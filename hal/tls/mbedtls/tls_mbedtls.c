@@ -2235,8 +2235,8 @@ startRenegotiationIfRequired(TLSSocket self)
                     return false;
                 }
 
-                DEBUG_PRINT("TLS", " renegotiation completed (server)\n");
-                self->renegotiationInProgress = false;
+                raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INFO, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Info: session renegotiation completed (server)", self);
+                self->lastRenegotiationTime = Hal_getMonotonicTimeInMs();              self->renegotiationInProgress = false;
                 self->renegotiationStartTime = 0;
                 self->lastRenegotiationTime = Hal_getMonotonicTimeInMs();
             }
@@ -2259,7 +2259,7 @@ startRenegotiationIfRequired(TLSSocket self)
 
         if (tlsHandshakeCompleted(self))
         {
-            DEBUG_PRINT("TLS", " renegotiation completed\n");
+            raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INFO, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Info: session renegotiation completed (client)", self);
             self->renegotiationInProgress = false;
             self->renegotiationStartTime = 0;
             self->lastRenegotiationTime = Hal_getMonotonicTimeInMs();

@@ -690,6 +690,7 @@ verifyCertificate(void* parameter, mbedtls_x509_crt* crt, int certificate_depth,
     char buffer[1024];
 
     mbedtls_x509_crt_info(buffer, 1023, "  ", crt);
+    mbedtls_pk_type_t crt_pk_type = mbedtls_pk_get_type(&crt->pk);
 
     DEBUG_PRINT("TLS", "%s\n", buffer);
 
@@ -714,15 +715,23 @@ verifyCertificate(void* parameter, mbedtls_x509_crt* crt, int certificate_depth,
     {
         /* Get the key size in bits of the public key from the certificate */
         size_t keyLengthBits = mbedtls_pk_get_bitlen(&crt->pk);
+        /*
+         * Elliptic curve keys are usually smaller than RSA keys, so we set a minimum of 256 bits for ECDSA/ECKEY and use the configured minimum for other key types.
+         * also, an elliptic curve might be negotiated after the connection is established with an RSA key (for example) if the server supports both RSA and ECDSA,
+         * so we need to support the key length for both cases.
+         */
+        const size_t minKeyLengthInBits = (crt_pk_type == MBEDTLS_PK_ECDSA ||crt_pk_type == MBEDTLS_PK_ECKEY) ? 256 : (size_t)(self->tlsConfig->minKeyLengthInBits);
+        DEBUG_PRINT("TLS", "Peer public key length: %zu bits minKeyLengthInBits: %zu bits\n",
+                    keyLengthBits, minKeyLengthInBits);
 
-        if (keyLengthBits < (size_t)(self->tlsConfig->minKeyLengthInBits))
+        if (keyLengthBits < minKeyLengthInBits)
         {
             *flags &= ~MBEDTLS_X509_BADCERT_BAD_KEY;
             raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INCIDENT, TLS_EVENT_CODE_ALM_INSUFFICIENT_KEY_LENGTH, "Alarm: insufficient key length", self);
             self->lastCertVerifyFlags = *flags;
             return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
         }
-        else if (keyLengthBits == (size_t)(self->tlsConfig->minKeyLengthInBits))
+        else if (keyLengthBits == minKeyLengthInBits)
         {
             *flags &= ~MBEDTLS_X509_BADCERT_BAD_KEY;
             raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_WARNING, TLS_EVENT_CODE_WRN_MIN_KEY_LENGTH, "Warning: minimum key length", self);

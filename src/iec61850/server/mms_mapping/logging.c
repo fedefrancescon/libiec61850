@@ -231,6 +231,9 @@ LogControl_destroy(LogControl* self)
 {
     if (self)
     {
+        if (self->isDynamicDataSet && self->dataSet)
+            MmsMapping_freeDynamicallyCreatedDataSet(self->dataSet);
+
         MmsValue_delete(self->mmsValue);
         GLOBAL_FREEMEM(self->name);
 
@@ -415,11 +418,10 @@ freeDynamicDataSet(LogControl* self)
     if (self->isDynamicDataSet)
     {
         if (self->dataSet)
-        {
             MmsMapping_freeDynamicallyCreatedDataSet(self->dataSet);
-            self->isDynamicDataSet = false;
-            self->dataSet = NULL;
-        }
+
+        self->isDynamicDataSet = false;
+        self->dataSet = NULL;
     }
 }
 
@@ -655,7 +657,8 @@ LIBIEC61850_LOG_SVC_writeAccessLogControlBlock(MmsMapping* self, MmsDomain* doma
                }
             }
         }
-        else {
+        else
+        {
             retVal = DATA_ACCESS_ERROR_TEMPORARILY_UNAVAILABLE;
             goto exit_function;
         }
@@ -669,6 +672,7 @@ LIBIEC61850_LOG_SVC_writeAccessLogControlBlock(MmsMapping* self, MmsDomain* doma
 
             if (strlen(dataSetRef) == 0)
             {
+                freeDynamicDataSet(logControl);
                 logControl->dataSet = NULL;
                 updateValue = true;
             }
@@ -1255,4 +1259,3 @@ MmsMapping_setLogStorage(MmsMapping* self, const char* logRef, LogStorage logSto
 }
 
 #endif /* (CONFIG_IEC61850_LOG_SERVICE == 1) */
-

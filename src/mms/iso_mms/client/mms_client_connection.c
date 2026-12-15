@@ -1,7 +1,7 @@
 /*
  *  mms_client_connection.c
  *
- *  Copyright 2013-2024 Michael Zillgith
+ *  Copyright 2013-2026 Michael Zillgith
  *
  *  This file is part of libIEC61850.
  *
@@ -41,12 +41,36 @@
 static void
 setConnectionState(MmsConnection self, MmsConnectionState newState)
 {
+    MmsConnectionStateChangedHandler handler;
+    void* handlerParameter;
+
     Semaphore_wait(self->associationStateLock);
     self->connectionState = newState;
+
+    if (self->connectWaitLock)
+    {
+        if ((newState == MMS_CONNECTION_STATE_CLOSED) || (newState == MMS_CONNECTION_STATE_CONNECTED))
+        {
+            Semaphore_post(self->connectWaitLock);
+            handler = NULL;
+            handlerParameter = NULL;
+        }
+        else
+        {
+            handler = self->connectWaitHandler;
+            handlerParameter = self->connectWaitHandlerParameter;
+        }
+    }
+    else
+    {
+        handler = self->stateChangedHandler;
+        handlerParameter = self->stateChangedHandlerParameter;
+    }
+
     Semaphore_post(self->associationStateLock);
 
-    if (self->stateChangedHandler)
-        self->stateChangedHandler(self, self->stateChangedHandlerParameter, newState);
+    if (handler)
+        handler(self, handlerParameter, newState);
 }
 
 static MmsConnectionState
@@ -126,7 +150,7 @@ handleUnconfirmedMmsPdu(MmsConnection self, ByteBuffer* message)
                         {
                             if (DEBUG_MMS_CLIENT)
                                 printf("report contains wrong number of access results\n");
-                            return;
+                            goto cleanup;
                         }
 
                         MmsValue* values = mmsClient_parseListOfAccessResults(
@@ -238,6 +262,7 @@ handleUnconfirmedMmsPdu(MmsConnection self, ByteBuffer* message)
                 printf("handleUnconfirmedMmsPdu: error parsing PDU at %u\n", (uint32_t) rval.consumed);
         }
 
+cleanup:
         asn_DEF_MmsPdu.free_struct(&asn_DEF_MmsPdu, mmsPdu, 0);
     }
 }
@@ -561,6 +586,9 @@ parseServiceError(uint8_t* buffer, int bufPos, int maxLength, MmsServiceError* e
         {
         case 0xa0: /* errorClass */
             {
+                if (bufPos >= endPos)
+                    return -1;
+
                 uint8_t errorClassTag = buffer[bufPos++];
                 bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, endPos);
 
@@ -601,6 +629,9 @@ mmsMsg_parseConfirmedErrorPDU(uint8_t* buffer, int bufPos, int maxBufPos, uint32
     if (hasInvokeId)
         *hasInvokeId = false;
 
+    if (bufPos >= maxBufPos)
+        goto exit_error;
+
     uint8_t tag = buffer[bufPos++];
     if (tag != 0xa2)
         goto exit_error;
@@ -615,7 +646,7 @@ mmsMsg_parseConfirmedErrorPDU(uint8_t* buffer, int bufPos, int maxBufPos, uint32
     {
         tag = buffer[bufPos++];
 
-        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, maxBufPos);
+        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, endPos);
 
         if (bufPos < 0)
             goto exit_error;
@@ -662,6 +693,9 @@ mmsMsg_parseRejectPDU(uint8_t* buffer, int bufPos, int maxBufPos, uint32_t* invo
     if (hasInvokeId)
         *hasInvokeId = false;
 
+    if (bufPos >= maxBufPos)
+        goto exit_error;
+
     uint8_t tag = buffer[bufPos++];
 
     if (tag != 0xa4)
@@ -677,7 +711,7 @@ mmsMsg_parseRejectPDU(uint8_t* buffer, int bufPos, int maxBufPos, uint32_t* invo
     {
         tag = buffer[bufPos++];
 
-        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, maxBufPos);
+        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, endPos);
 
         if (bufPos < 0)
             goto exit_error;
@@ -734,7 +768,6 @@ handleAsyncResponse(MmsConnection self, ByteBuffer* response, uint32_t bufPos, M
 
                 handler(outstandingCall->invokeId, outstandingCall->userParameter, err, value);
             }
-
         }
     }
     else if (outstandingCall->type == MMS_CALL_TYPE_READ_MULTIPLE_VARIABLES)
@@ -907,8 +940,8 @@ handleAsyncResponse(MmsConnection self, ByteBuffer* response, uint32_t bufPos, M
         }
         else
         {
-            int vmdLogicalStatus;
-            int vmdPhysicalStatus;
+            int vmdLogicalStatus = 0;
+            int vmdPhysicalStatus = 0;
 
             if (mmsClient_parseStatusResponse(self, response, bufPos, &vmdLogicalStatus, &vmdPhysicalStatus) == false)
                 err = MMS_ERROR_PARSING_RESPONSE;
@@ -933,7 +966,6 @@ handleAsyncResponse(MmsConnection self, ByteBuffer* response, uint32_t bufPos, M
                 handler(outstandingCall->invokeId, outstandingCall->userParameter, MMS_ERROR_PARSING_RESPONSE,
                         NULL, NULL, NULL);
             }
-
         }
     }
     else if (outstandingCall->type == MMS_CALL_TYPE_READ_JOURNAL)
@@ -1043,10 +1075,12 @@ handleAsyncResponse(MmsConnection self, ByteBuffer* response, uint32_t bufPos, M
                 GLOBAL_FREEMEM(outstandingCall->internalParameter.ptr);
         }
 
-        if (err != MMS_ERROR_NONE) {
+        if (err != MMS_ERROR_NONE)
+        {
             handler(outstandingCall->invokeId, outstandingCall->userParameter, err, false);
         }
-        else {
+        else
+        {
             handler(outstandingCall->invokeId, outstandingCall->userParameter, err, true);
         }
     }
@@ -1085,32 +1119,35 @@ mmsIsoCallback(IsoIndication indication, void* parameter, ByteBuffer* payload)
 
         uint64_t currentTime = Hal_getMonotonicTimeInMs();
 
-        int i = 0;
+        /* remove outstanding calls that timed out */
 
+        struct sMmsOutstandingCall expired[CONFIG_DEFAULT_MAX_SERV_OUTSTANDING_CALLED];
+        int expiredCount = 0;
+
+        Semaphore_wait(self->outstandingCallsLock);
+
+        int i = 0;
         for (i = 0; i < self->maxOutstandingCalled; i++)
         {
-            Semaphore_wait(self->outstandingCallsLock);
-
             if (self->outstandingCalls[i].isUsed)
             {
-                Semaphore_post(self->outstandingCallsLock);
-
                 if (currentTime > self->outstandingCalls[i].timeout)
                 {
-                    if (self->outstandingCalls[i].type != MMS_CALL_TYPE_NONE)
-                        handleAsyncResponse(self, NULL, 0, &(self->outstandingCalls[i]), MMS_ERROR_SERVICE_TIMEOUT);
-
-                    Semaphore_wait(self->outstandingCallsLock);
+                    expired[expiredCount++] = self->outstandingCalls[i];
 
                     self->outstandingCalls[i].isUsed = false;
-
-                    Semaphore_post(self->outstandingCallsLock);
                 }
             }
-            else {
-                Semaphore_post(self->outstandingCallsLock);
-            }
         }
+
+        Semaphore_post(self->outstandingCallsLock);
+
+        for (i = 0; i < expiredCount; i++)
+        {
+            handleAsyncResponse(self, NULL, 0, &expired[i], MMS_ERROR_SERVICE_TIMEOUT);
+        }
+
+        /* check for conclude timeout */
 
         if (self->concludeHandler)
         {
@@ -1171,12 +1208,8 @@ mmsIsoCallback(IsoIndication indication, void* parameter, ByteBuffer* payload)
         return false;
     }
 
-    if (payload != NULL)
-    {
-        if (ByteBuffer_getSize(payload) < 1) {
-            return false;
-        }
-    }
+    if ((payload == NULL) || (ByteBuffer_getSize(payload) < 1))
+        return false;
 
     uint8_t* buf = ByteBuffer_getBuffer(payload);
 
@@ -1324,7 +1357,6 @@ mmsIsoCallback(IsoIndication indication, void* parameter, ByteBuffer* payload)
 
                 return false;
             }
-
         }
     }
     else if (tag == 0xa4)
@@ -1362,11 +1394,13 @@ mmsIsoCallback(IsoIndication indication, void* parameter, ByteBuffer* payload)
                             printf("MMS_CLIENT: internal problem (unexpected call type - reject PDU)\n");
                     }
                 }
-                else {
+                else
+                {
                     return false;
                 }
             }
-            else {
+            else
+            {
                 return false;
             }
         }
@@ -1382,6 +1416,10 @@ mmsIsoCallback(IsoIndication indication, void* parameter, ByteBuffer* payload)
 
         bufPos = BerDecoder_decodeLength(buf, &length, bufPos, payload->size);
         if (bufPos < 0)
+            goto exit_with_error;
+
+        /* verify that the validated element length allows reading the next tag */
+        if (length < 1)
             goto exit_with_error;
 
         if (buf[bufPos++] == 0x02)
@@ -1452,6 +1490,9 @@ mmsIsoCallback(IsoIndication indication, void* parameter, ByteBuffer* payload)
 
             if ((nestedTag & 0x1f) == 0x1f)
             {
+                if (bufPos >= payload->size)
+                    goto exit_with_error;
+
                 extendedTag = true;
                 nestedTag = buf[bufPos++];
             }
@@ -1577,8 +1618,15 @@ connectionHandlingThread(void* parameter)
 {
     MmsConnection self = (MmsConnection) parameter;
 
-    while (self->connectionThreadRunning)
+    while (true)
     {
+        Semaphore_wait(self->associationStateLock);
+        bool running = self->connectionThreadRunning;
+        Semaphore_post(self->associationStateLock);
+
+        if (running == false)
+            break;
+
         if (MmsConnection_tick(self))
             Thread_sleep(10);
     }
@@ -1676,14 +1724,23 @@ MmsConnection_destroy(MmsConnection self)
 #if (CONFIG_MMS_THREADLESS_STACK == 0)
         if (self->createThread)
         {
-            if (self->connectionHandlingThread)
+            Semaphore_wait(self->associationStateLock);
+            Thread connectionHandlingThread = self->connectionHandlingThread;
+
+            if (connectionHandlingThread)
             {
-                if (self->connectionThreadRunning)
-                {
-                    self->connectionThreadRunning = false;
-                    Thread_destroy(self->connectionHandlingThread);
-                    self->connectionHandlingThread = NULL;
-                }
+                self->connectionThreadRunning = false;
+            }
+
+            Semaphore_post(self->associationStateLock);
+
+            if (connectionHandlingThread)
+            {
+                Thread_destroy(connectionHandlingThread);
+
+                Semaphore_wait(self->associationStateLock);
+                self->connectionHandlingThread = NULL;
+                Semaphore_post(self->associationStateLock);
             }
         }
 #endif
@@ -1783,8 +1840,10 @@ MmsConnection_setConnectionLostHandler(MmsConnection self, MmsConnectionLostHand
 void
 MmsConnection_setConnectionStateChangedHandler(MmsConnection self, MmsConnectionStateChangedHandler handler, void* parameter)
 {
+    Semaphore_wait(self->associationStateLock);
     self->stateChangedHandler = handler;
     self->stateChangedHandlerParameter = parameter;
+    Semaphore_post(self->associationStateLock);
 }
 
 void
@@ -1854,48 +1913,37 @@ MmsConnection_setTLSConfiguration(MmsConnection self, TLSConfiguration tlsConfig
     IsoClientConnection_setTLSConfiguration(self->isoClient, tlsConfig);
 }
 
-struct connectParameters
-{
-    Semaphore sem;
-    MmsConnectionState state;
-    MmsConnectionStateChangedHandler originalHandler;
-    void* originalParameter;
-};
-
-static void
-internalConnectionStateChangedHandler (MmsConnection connection, void* parameter, MmsConnectionState newState)
-{
-    struct connectParameters* conParams = (struct connectParameters*) parameter;
-
-    if ((newState == MMS_CONNECTION_STATE_CLOSED) || (newState == MMS_CONNECTION_STATE_CONNECTED))
-    {
-        conParams->state = newState;
-
-        /* unblock user thread */
-        Semaphore_post(conParams->sem);
-    }
-    else {
-        if (conParams->originalHandler)
-            conParams->originalHandler(connection, conParams->originalParameter, newState);
-    }
-}
-
 bool
 MmsConnection_connect(MmsConnection self, MmsError* mmsError, const char* serverName, int serverPort)
 {
     bool success = false;
 
-    struct connectParameters conParams;
+    Semaphore connectWaitSemaphore = Semaphore_create(0);
 
-    conParams.sem = Semaphore_create(1);
-    conParams.state = MMS_CONNECTION_STATE_CONNECTING;
-    conParams.originalHandler = self->stateChangedHandler;
-    conParams.originalParameter = self->stateChangedHandlerParameter;
+    if (connectWaitSemaphore == NULL)
+    {
+        *mmsError = MMS_ERROR_RESOURCE_OTHER;
+        return false;
+    }
 
-    Semaphore_wait(conParams.sem);
+    Semaphore_wait(self->associationStateLock);
 
-    self->stateChangedHandler = internalConnectionStateChangedHandler;
-    self->stateChangedHandlerParameter = &conParams;
+    if (self->connectWaitLock)
+    {
+        Semaphore_post(self->associationStateLock);
+        Semaphore_destroy(connectWaitSemaphore);
+        *mmsError = MMS_ERROR_OTHER;
+        return false;
+    }
+
+    MmsConnectionStateChangedHandler originalHandler = self->stateChangedHandler;
+    void* originalParameter = self->stateChangedHandlerParameter;
+
+    self->connectWaitLock = connectWaitSemaphore;
+    self->connectWaitHandler = originalHandler;
+    self->connectWaitHandlerParameter = originalParameter;
+
+    Semaphore_post(self->associationStateLock);
 
     MmsError err;
 
@@ -1903,9 +1951,16 @@ MmsConnection_connect(MmsConnection self, MmsError* mmsError, const char* server
 
     if (err == MMS_ERROR_NONE)
     {
-        Semaphore_wait(conParams.sem);
+        Semaphore_wait(connectWaitSemaphore);
 
-        if (conParams.state == MMS_CONNECTION_STATE_CONNECTED)
+        Semaphore_wait(self->associationStateLock);
+        MmsConnectionState state = self->connectionState;
+        self->connectWaitLock = NULL;
+        self->connectWaitHandler = NULL;
+        self->connectWaitHandlerParameter = NULL;
+        Semaphore_post(self->associationStateLock);
+
+        if (state == MMS_CONNECTION_STATE_CONNECTED)
         {
             *mmsError = MMS_ERROR_NONE;
             success = true;
@@ -1915,18 +1970,21 @@ MmsConnection_connect(MmsConnection self, MmsError* mmsError, const char* server
             *mmsError = MMS_ERROR_CONNECTION_REJECTED;
         }
 
-        if (conParams.originalHandler)
-            conParams.originalHandler(self, conParams.originalParameter, conParams.state);
+        if (originalHandler)
+            originalHandler(self, originalParameter, state);
     }
     else
     {
         *mmsError = err;
+
+        Semaphore_wait(self->associationStateLock);
+        self->connectWaitLock = NULL;
+        self->connectWaitHandler = NULL;
+        self->connectWaitHandlerParameter = NULL;
+        Semaphore_post(self->associationStateLock);
     }
 
-    Semaphore_destroy(conParams.sem);
-
-    self->stateChangedHandler = conParams.originalHandler;
-    self->stateChangedHandlerParameter = conParams.originalParameter;
+    Semaphore_destroy(connectWaitSemaphore);
 
     return success;
 }
@@ -1949,11 +2007,27 @@ MmsConnection_connectAsync(MmsConnection self, MmsError* mmsError, const char* s
 #if (CONFIG_MMS_THREADLESS_STACK == 0)
     if (self->createThread)
     {
+        Semaphore_wait(self->associationStateLock);
+
         if (self->connectionHandlingThread == NULL)
         {
             self->connectionHandlingThread = Thread_create(connectionHandlingThread, self, false);
-            self->connectionThreadRunning = true;
-            Thread_start(self->connectionHandlingThread);
+
+            if (self->connectionHandlingThread)
+            {
+                self->connectionThreadRunning = true;
+                Thread_start(self->connectionHandlingThread);
+            }
+        }
+
+        bool threadAvailable = (self->connectionHandlingThread != NULL);
+
+        Semaphore_post(self->associationStateLock);
+
+        if (threadAvailable == false)
+        {
+            *mmsError = MMS_ERROR_RESOURCE_OTHER;
+            return;
         }
     }
 #endif
@@ -1980,7 +2054,8 @@ MmsConnection_connectAsync(MmsConnection self, MmsError* mmsError, const char* s
         setConnectionState(self, MMS_CONNECTION_STATE_CONNECTING);
         *mmsError = MMS_ERROR_NONE;
     }
-    else {
+    else
+    {
         *mmsError = MMS_ERROR_OTHER;
     }
 }
@@ -2010,7 +2085,8 @@ MmsConnection_abortAsync(MmsConnection self, MmsError* mmsError)
         IsoClientConnection_abortAsync(self->isoClient);
         *mmsError = MMS_ERROR_NONE;
     }
-    else {
+    else
+    {
         *mmsError = MMS_ERROR_CONNECTION_LOST;
     }
 }
@@ -2037,7 +2113,8 @@ MmsConnection_abort(MmsConnection self, MmsError* mmsError)
                 success = true;
                 break;
             }
-            else {
+            else
+            {
                 Thread_sleep(10);
             }
         }
@@ -2045,7 +2122,6 @@ MmsConnection_abort(MmsConnection self, MmsError* mmsError)
 
     if (success == false)
     {
-        IsoClientConnection_close(self->isoClient);
         *mmsError = MMS_ERROR_SERVICE_TIMEOUT;
     }
 
@@ -3828,7 +3904,6 @@ fileOpenHandler(uint32_t invokeId, void* parameter, MmsError mmsError, int32_t f
     Semaphore_post(parameters->waitForResponse);
 }
 
-
 int32_t
 MmsConnection_fileOpen(MmsConnection self, MmsError* mmsError, const char* filename, uint32_t initialPosition,
         uint32_t* fileSize, uint64_t* lastModified)
@@ -4745,7 +4820,8 @@ MmsConnection_writeMultipleVariables(MmsConnection self, MmsError* mmsError, con
         else
             LinkedList_destroyDeep(parameter.result, (LinkedListValueDeleteFunction) MmsValue_delete);
     }
-    else {
+    else
+    {
         if (accessResults)
             *accessResults = NULL;
     }

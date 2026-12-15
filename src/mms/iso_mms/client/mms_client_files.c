@@ -1,7 +1,7 @@
 /*
  *  mms_client_files.c
  *
- *  Copyright 2013 - 2022 Michael Zillgith
+ *  Copyright 2013-2026 Michael Zillgith
  *
  *  This file is part of libIEC61850.
  *
@@ -131,7 +131,6 @@ mmsClient_handleFileOpenRequest(MmsConnection connection, uint8_t* buffer, int b
 
     if (hasFileName)
     {
-
         if (mmsMsg_isFilenameSave(filename) == false)
         {
             /* potential attack */
@@ -279,6 +278,9 @@ mmsClient_createFileOpenRequest(uint32_t invokeId, ByteBuffer* request, const ch
     uint32_t confirmedRequestPduSize =
         2 + invokeIdSize + 2 + BerEncoder_determineLengthSize(fileOpenRequestSize) + fileOpenRequestSize;
 
+    if (confirmedRequestPduSize > request->maxSize)
+        return;
+
     int bufPos = 0;
     uint8_t* buffer = request->buffer;
 
@@ -311,6 +313,9 @@ mmsClient_createFileDeleteRequest(uint32_t invokeId, ByteBuffer* request, const 
 
     uint32_t confirmedRequestPduSize =
         1 + 2 + invokeIdSize + 1 + BerEncoder_determineLengthSize(fileDeleteRequestSize) + fileDeleteRequestSize;
+
+    if (confirmedRequestPduSize > request->maxSize)
+        return;
 
     int bufPos = 0;
     uint8_t* buffer = request->buffer;
@@ -346,6 +351,9 @@ mmsClient_createFileReadRequest(uint32_t invokeId, ByteBuffer* request, int32_t 
 
     uint32_t confirmedRequestPduSize = 1 + 2 + 2 + invokeIdSize + frsmIdSize;
 
+    if (confirmedRequestPduSize > request->maxSize)
+        return;
+
     int bufPos = 0;
     uint8_t* buffer = request->buffer;
 
@@ -368,7 +376,6 @@ encodeFileSpecification(uint8_t tag, const char* fileSpecification, uint8_t* buf
 
     if (buffer != NULL)
     {
-
         bufPos = BerEncoder_encodeTL(tag, fileNameSeqSize, buffer, bufPos);
         bufPos = BerEncoder_encodeOctetString(0x19, (uint8_t*)fileSpecification, fileNameStringSize, buffer, bufPos);
 
@@ -397,6 +404,9 @@ mmsClient_createFileDirectoryRequest(uint32_t invokeId, ByteBuffer* request, con
         parameterSize += encodeFileSpecification(0xa1, continueAfter, NULL, 0);
 
     confirmedRequestPduSize += BerEncoder_determineLengthSize(parameterSize) + parameterSize;
+
+    if (confirmedRequestPduSize > request->maxSize)
+        return;
 
     int bufPos = 0;
     uint8_t* buffer = request->buffer;
@@ -434,6 +444,9 @@ mmsClient_createFileRenameRequest(uint32_t invokeId, ByteBuffer* request, const 
     uint32_t confirmedRequestPduSize =
         2 + invokeIdSize + 2 + BerEncoder_determineLengthSize(parameterSize) + parameterSize;
 
+    if (confirmedRequestPduSize > request->maxSize)
+        return;
+
     int bufPos = 0;
     uint8_t* buffer = request->buffer;
 
@@ -467,6 +480,9 @@ mmsClient_createObtainFileRequest(uint32_t invokeId, ByteBuffer* request, const 
 
     uint32_t confirmedRequestPduSize =
         2 + invokeIdSize + 2 + BerEncoder_determineLengthSize(parameterSize) + parameterSize;
+
+    if (confirmedRequestPduSize > request->maxSize)
+        return;
 
     int bufPos = 0;
     uint8_t* buffer = request->buffer;
@@ -556,15 +572,20 @@ parseDirectoryEntry(uint8_t* buffer, int bufPos, int maxBufPos, uint32_t invokeI
             return false;
         }
 
+        int endPos = bufPos + length;
+
         switch (tag)
         {
         case 0xa0: /* file-name */
+
+            if (length < 1)
+                return false;
 
             filename = fileNameMemory;
 
             tag = buffer[bufPos++];
 
-            bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, maxBufPos);
+            bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, endPos);
             if (bufPos < 0)
             {
                 if (DEBUG_MMS_CLIENT)
@@ -612,6 +633,9 @@ static bool
 parseListOfDirectoryEntries(uint8_t* buffer, int bufPos, int maxBufPos, uint32_t invokeId,
                             MmsConnection_FileDirectoryHandler handler, void* parameter)
 {
+    if (bufPos >= maxBufPos)
+        return false;
+
     uint8_t tag = buffer[bufPos++];
 
     if (tag != 0x30)
@@ -630,18 +654,21 @@ parseListOfDirectoryEntries(uint8_t* buffer, int bufPos, int maxBufPos, uint32_t
     {
         tag = buffer[bufPos++];
 
-        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, maxBufPos);
+        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, endPos);
         if (bufPos < 0)
             return false;
 
         switch (tag)
         {
         case 0x30: /* Sequence */
-            parseDirectoryEntry(buffer, bufPos, bufPos + length, invokeId, handler, parameter);
+            if (parseDirectoryEntry(buffer, bufPos, bufPos + length, invokeId, handler, parameter) == false)
+                return false;
             bufPos += length;
             break;
+
         case 0x00: /* indefinite length end tag -> ignore */
             break;
+
         default:
             bufPos += length;
             if (DEBUG_MMS_CLIENT)
@@ -661,6 +688,9 @@ mmsClient_parseFileDirectoryResponse(ByteBuffer* response, int bufPos, uint32_t 
     int maxBufPos = response->size;
     int length;
 
+    if (bufPos >= maxBufPos)
+        return false;
+
     uint8_t tag = buffer[bufPos++];
 
     if (tag != 0xbf)
@@ -669,6 +699,9 @@ mmsClient_parseFileDirectoryResponse(ByteBuffer* response, int bufPos, uint32_t 
             printf("mmsClient_parseFileDirectoryResponse: unknown tag %02x\n", tag);
         return false;
     }
+
+    if (bufPos >= maxBufPos)
+        return false;
 
     tag = buffer[bufPos++];
 
@@ -691,14 +724,15 @@ mmsClient_parseFileDirectoryResponse(ByteBuffer* response, int bufPos, uint32_t 
     {
         tag = buffer[bufPos++];
 
-        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, maxBufPos);
+        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, endPos);
         if (bufPos < 0)
             return false;
 
         switch (tag)
         {
         case 0xa0: /* listOfDirectoryEntries */
-            parseListOfDirectoryEntries(buffer, bufPos, bufPos + length, invokeId, handler, parameter);
+            if (parseListOfDirectoryEntries(buffer, bufPos, bufPos + length, invokeId, handler, parameter) == false)
+                return false;
 
             bufPos += length;
             break;
@@ -727,6 +761,9 @@ mmsMsg_parseFileOpenResponse(uint8_t* buffer, int bufPos, int maxBufPos, int32_t
 {
     int length;
 
+    if (bufPos >= maxBufPos)
+        return false;
+
     uint8_t tag = buffer[bufPos++];
 
     if (tag != 0xbf)
@@ -735,6 +772,9 @@ mmsMsg_parseFileOpenResponse(uint8_t* buffer, int bufPos, int maxBufPos, int32_t
             printf("MMS: mmsClient_parseFileOpenResponse: unknown tag %02x\n", tag);
         return false;
     }
+
+    if (bufPos >= maxBufPos)
+        return false;
 
     tag = buffer[bufPos++];
 
@@ -755,7 +795,7 @@ mmsMsg_parseFileOpenResponse(uint8_t* buffer, int bufPos, int maxBufPos, int32_t
     {
         tag = buffer[bufPos++];
 
-        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, maxBufPos);
+        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, endPos);
         if (bufPos < 0)
             return false;
 
@@ -792,6 +832,9 @@ mmsMsg_parseFileReadResponse(uint8_t* buffer, int bufPos, int maxBufPos, uint32_
     uint8_t* data = NULL;
     int dataLen = 0;
 
+    if (bufPos >= maxBufPos)
+        return false;
+
     uint8_t tag = buffer[bufPos++];
 
     if (tag != 0xbf)
@@ -800,6 +843,9 @@ mmsMsg_parseFileReadResponse(uint8_t* buffer, int bufPos, int maxBufPos, uint32_
             printf("MMS_CLIENT/SERVER: mmsClient_parseFileReadResponse: unknown tag %02x\n", tag);
         return false;
     }
+
+    if (bufPos >= maxBufPos)
+        return false;
 
     tag = buffer[bufPos++];
 
@@ -822,7 +868,7 @@ mmsMsg_parseFileReadResponse(uint8_t* buffer, int bufPos, int maxBufPos, uint32_
     {
         tag = buffer[bufPos++];
 
-        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, maxBufPos);
+        bufPos = BerDecoder_decodeLength(buffer, &length, bufPos, endPos);
         if (bufPos < 0)
             return false;
 
@@ -871,6 +917,9 @@ mmsClient_createFileCloseRequest(uint32_t invokeId, ByteBuffer* request, int32_t
     BerInteger_setInt32(&frsmIdBer, frsmId);
 
     uint32_t confirmedRequestPduSize = 1 + 2 + 2 + invokeIdSize + frsmIdBer.size;
+
+    if (confirmedRequestPduSize > request->maxSize)
+        return;
 
     int bufPos = 0;
     uint8_t* buffer = request->buffer;

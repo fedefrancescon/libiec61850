@@ -35,6 +35,7 @@
 
 #include "iso_server_private.h"
 
+
 #ifndef DEBUG_ISO_SERVER
 #ifdef DEBUG
 #define DEBUG_ISO_SERVER 1
@@ -71,6 +72,7 @@ struct sIsoConnection
 #if (CONFIG_MMS_SUPPORT_TLS == 1)
     TLSConfiguration tlsConfiguration;
     TLSSocket tlsSocket;
+    bool tlsConnectionPending;
 #endif
 
     int state;
@@ -172,9 +174,40 @@ IsoConnection_removeFromHandleSet(const IsoConnection self, HandleSet handles)
     Handleset_removeSocket(handles, self->socket);
 }
 
+#if (CONFIG_MMS_SUPPORT_TLS == 1)
+bool
+IsoConnection_isTLSConnectionPending(IsoConnection self)
+{
+    return self->tlsConnectionPending;
+}
+
+bool
+IsoConnection_tickTLS(IsoConnection self)
+{
+    if (self->tlsSocket)
+    {
+        if (self->state != ISO_CON_STATE_RUNNING)
+            return false;
+        if (!TLSSocket_tick(self->tlsSocket))
+        {
+            self->state = ISO_CON_STATE_STOPPED;
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 void
 IsoConnection_callTickHandler(IsoConnection self)
 {
+#if (CONFIG_MMS_SUPPORT_TLS == 1)
+    if (!IsoConnection_tickTLS(self))
+        return;
+    if (self->tlsConnectionPending)
+        return; /* Wait for authenticated incoming COTP data before notifying MMS. */
+#endif
+
     CotpConnection_flushBuffer(self->cotpConnection);
 
     if (self->tickHandler)
@@ -237,6 +270,13 @@ handleSessionConnect(IsoConnection self, ByteBuffer* sessionUserData)
         printf("ISO_SERVER: iso_connection: presentation ok\n");
 
     ByteBuffer* acseBuffer = &(self->presentation->nextPayload);
+
+    if ((acseBuffer->size == 0) || (acseBuffer->buffer[0] != 0x60))
+    {
+        self->state = ISO_CON_STATE_STOPPED;
+        return;
+    }
+
     AcseIndication aIndication = AcseConnection_parseMessage(self->acseConnection, acseBuffer);
 
     if (aIndication != ACSE_ASSOCIATE)
@@ -465,6 +505,11 @@ IsoConnection_handleTcpConnection(IsoConnection self, bool isSingleThread)
     (void)isSingleThread;
 #endif
 
+#if (CONFIG_MMS_SUPPORT_TLS == 1)
+    if (!IsoConnection_tickTLS(self))
+        return;
+#endif
+
     TpktState tpktState = CotpConnection_readToTpktBuffer(self->cotpConnection);
 
     if (tpktState == TPKT_ERROR)
@@ -472,6 +517,16 @@ IsoConnection_handleTcpConnection(IsoConnection self, bool isSingleThread)
 
     if (tpktState != TPKT_PACKET_COMPLETE)
         return;
+
+#if (CONFIG_MMS_SUPPORT_TLS == 1)
+    if (self->tlsConnectionPending)
+    {
+        /* A decrypted COTP packet proves that the initial TLS handshake succeeded. */
+        self->tlsConnectionPending = false;
+        if (self->tickHandler)
+            self->tickHandler(self->handlerParameter);
+    }
+#endif
 
     CotpIndication cotpIndication = CotpConnection_parseIncomingMessage(self->cotpConnection);
 
@@ -545,6 +600,7 @@ IsoConnection_create(Socket socket, IsoServer isoServer, bool isSingleThread)
         {
             self->tlsConfiguration = tlsConfig;
             self->tlsSocket = TLSSocket_create(socket, tlsConfig, true);
+            self->tlsConnectionPending = true;
 
             if (self->tlsSocket == NULL)
             {
@@ -616,7 +672,7 @@ IsoConnection_create(Socket socket, IsoServer isoServer, bool isSingleThread)
 #endif
 
         if (DEBUG_ISO_SERVER)
-            printf("ISO_SERVER: IsoConnection: Start to handle connection for client %s\n", self->clientAddress);
+            printf("ISO_SERVER: IsoConnection: Start to handle connection for client %s\n", self->clientAddress ? self->clientAddress : "unknown");
 
 #if (CONFIG_MMS_SINGLE_THREADED == 0)
 #if (CONFIG_MMS_THREADLESS_STACK == 0)
@@ -789,6 +845,15 @@ IsoConnection_close(IsoConnection self)
         }
 #else
         /* For single-threaded mode: close the socket before finalizing */
+
+#if (CONFIG_MMS_SUPPORT_TLS == 1)
+        if (self->tlsSocket)
+        {
+            TLSSocket_close(self->tlsSocket);
+            self->tlsSocket = NULL;
+        }
+#endif
+
         if (self->socket != NULL)
         {
             Socket_destroy(self->socket);

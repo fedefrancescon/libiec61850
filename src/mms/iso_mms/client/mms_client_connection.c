@@ -349,6 +349,10 @@ removeFromOutstandingCalls(MmsConnection self, uint32_t invokeId)
         {
             if (self->outstandingCalls[i].invokeId == invokeId)
             {
+#if (MMS_OBTAIN_FILE_SERVICE == 1)
+                if (self->outstandingCalls[i].type == MMS_CALL_TYPE_OBTAIN_FILE)
+                    mmsClient_closeObtainFileHandles(self, &self->outstandingCalls[i]);
+#endif
                 self->outstandingCalls[i].isUsed = false;
                 break;
             }
@@ -1024,9 +1028,9 @@ handleAsyncResponse(MmsConnection self, ByteBuffer* response, uint32_t bufPos, M
         }
         else
         {
-            int32_t frsmId;
-            uint32_t fileSize;
-            uint64_t lastModified;
+            int32_t frsmId = 0;
+            uint32_t fileSize = 0;
+            uint64_t lastModified = 0;
 
             if (mmsMsg_parseFileOpenResponse(ByteBuffer_getBuffer(response), bufPos, ByteBuffer_getSize(response),
                     &frsmId, &fileSize, &lastModified) == false)
@@ -1135,6 +1139,10 @@ mmsIsoCallback(IsoIndication indication, void* parameter, ByteBuffer* payload)
                 {
                     expired[expiredCount++] = self->outstandingCalls[i];
 
+#if (MMS_OBTAIN_FILE_SERVICE == 1)
+                    if (self->outstandingCalls[i].type == MMS_CALL_TYPE_OBTAIN_FILE)
+                        mmsClient_closeObtainFileHandles(self, &self->outstandingCalls[i]);
+#endif
                     self->outstandingCalls[i].isUsed = false;
                 }
             }
@@ -1189,6 +1197,10 @@ mmsIsoCallback(IsoIndication indication, void* parameter, ByteBuffer* payload)
 
                     Semaphore_wait(self->outstandingCallsLock);
 
+#if (MMS_OBTAIN_FILE_SERVICE == 1)
+                    if (self->outstandingCalls[i].type == MMS_CALL_TYPE_OBTAIN_FILE)
+                        mmsClient_closeObtainFileHandles(self, &self->outstandingCalls[i]);
+#endif
                     self->outstandingCalls[i].isUsed = false;
                 }
 
@@ -1766,7 +1778,7 @@ MmsConnection_destroy(MmsConnection self)
 #endif
 
         /* Close outstanding open files */
-        mmsClient_closeOutstandingOpenFiles(self);
+        mmsClient_closeObtainFileHandles(self, NULL);
 #endif
 
         GLOBAL_FREEMEM(self);
@@ -2049,13 +2061,15 @@ MmsConnection_connectAsync(MmsConnection self, MmsError* mmsError, const char* s
     }
 #endif /* (CONFIG_MMS_RAW_MESSAGE_LOGGING == 1) */
 
+    setConnectionState(self, MMS_CONNECTION_STATE_CONNECTING);
+
     if (IsoClientConnection_associateAsync(self->isoClient, self->connectTimeout, self->requestTimeout))
     {
-        setConnectionState(self, MMS_CONNECTION_STATE_CONNECTING);
         *mmsError = MMS_ERROR_NONE;
     }
     else
     {
+        setConnectionState(self, MMS_CONNECTION_STATE_CLOSED);
         *mmsError = MMS_ERROR_OTHER;
     }
 }

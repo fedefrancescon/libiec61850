@@ -702,7 +702,6 @@ mmsServerConnection_stopFileUploadTasks(MmsServerConnection self)
         {
             if (server->fileUploadTasks[i].connection == self)
             {
-
                 /* stop file upload task */
                 server->fileUploadTasks[i].state = MMS_FILE_UPLOAD_STATE_INTERRUPTED;
             }
@@ -1035,6 +1034,9 @@ static int
 addFileEntriesToResponse(const char* basepath, uint8_t* buffer, int bufPos, int maxBufSize, char* directoryName,
                          char** continueAfterFileName, bool* moreFollows)
 {
+    if (bufPos < 0)
+        return -1;
+
     int directoryNameLength = strlen(directoryName);
 
     DirectoryHandle directory = openDirectory(basepath, directoryName);
@@ -1048,18 +1050,24 @@ addFileEntriesToResponse(const char* basepath, uint8_t* buffer, int bufPos, int 
         {
             directoryName[directoryNameLength] = 0;
 
-            if (directoryNameLength > 0)
+            int separatorLength = (directoryNameLength > 0 && directoryName[directoryNameLength - 1] != '/') ? 1 : 0;
+            int fileNameLength = strlen(fileName);
+
+            if (directoryNameLength + separatorLength + fileNameLength >= 256)
             {
-                if (directoryName[directoryNameLength - 1] != '/')
-                    StringUtils_appendString(directoryName, 256, "/");
+                bufPos = -1;
+                break;
             }
+
+            if (separatorLength > 0)
+                StringUtils_appendString(directoryName, 256, "/");
 
             StringUtils_appendString(directoryName, 256, fileName);
 
             bufPos = addFileEntriesToResponse(basepath, buffer, bufPos, maxBufSize, directoryName,
                                               continueAfterFileName, moreFollows);
 
-            if (*moreFollows == true)
+            if (bufPos < 0 || *moreFollows == true)
                 break;
 
             fileName = FileSystem_readDirectory(directory, &isDirectory);

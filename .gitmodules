@@ -1,4 +1,4 @@
-[submodule "third_party/mbedtls/mbedtls-2.28"]
-	path = third_party/mbedtls/mbedtls-2.28
+[submodule "third_party/mbedtls/mbedtls-3.6.0"]
+	path = third_party/mbedtls/mbedtls-3.6.0
 	url = https://github.com/Mbed-TLS/mbedtls
-	branch = mbedtls-2.28
+	branch = mbedtls-3.6

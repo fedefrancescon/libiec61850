@@ -201,6 +201,9 @@ struct sTLSSocket
 {
     mbedtls_ssl_context ssl;
     Socket socket;
+    /* serializes the users of the ssl context: mbedtls contexts are not thread safe and the
+     * read, write and tick functions can be called from different threads */
+    Semaphore ioMutex;
     TLSHandshakeState initialHandshakeState;
     uint64_t initialHandshakeDeadline;
     mbedtls_ssl_config conf;
@@ -1709,6 +1712,7 @@ TLSSocket_create(Socket socket, TLSConfiguration configuration, bool storeClient
     if (self)
     {
         self->socket = socket;
+        self->ioMutex = Semaphore_create(1);
         self->initialHandshakeState = TLS_HANDSHAKE_PENDING;
         self->tlsConfig = configuration;
         self->storePeerCert = storeClientCert;
@@ -1829,6 +1833,7 @@ TLSSocket_create(Socket socket, TLSConfiguration configuration, bool storeClient
                         {
                             if (configuration->configMutex)
                                 Semaphore_post(configuration->configMutex);
+                            Semaphore_destroy(self->ioMutex);
                             GLOBAL_FREEMEM(self);
                             return NULL;
                         }
@@ -2245,7 +2250,7 @@ startRenegotiationIfRequired(TLSSocket self)
                 }
 
                 raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INFO, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Info: session renegotiation completed (server)", self);
-                self->lastRenegotiationTime = Hal_getMonotonicTimeInMs();              self->renegotiationInProgress = false;
+                self->renegotiationInProgress = false;
                 self->renegotiationStartTime = 0;
                 self->lastRenegotiationTime = Hal_getMonotonicTimeInMs();
             }
@@ -2311,7 +2316,7 @@ startRenegotiationIfRequired(TLSSocket self)
         self->renegotiationInProgress = false;
         self->renegotiationStartTime = 0;
         self->lastRenegotiationTime = Hal_getMonotonicTimeInMs();
-        DEBUG_PRINT("TLS", " renegotiation completed\n");
+        raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INFO, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Info: session renegotiation completed", self);
         self->handshakeInProgress = false;
     }
     else
@@ -2322,8 +2327,8 @@ startRenegotiationIfRequired(TLSSocket self)
     return true;
 }
 
-bool
-TLSSocket_tick(TLSSocket self)
+static bool
+tlsSocket_tick(TLSSocket self)
 {
     if (self->initialHandshakeState != TLS_HANDSHAKE_COMPLETE)
         return progressInitialHandshake(self) != TLS_HANDSHAKE_FAILED;
@@ -2353,8 +2358,8 @@ TLSSocket_tick(TLSSocket self)
     return true;
 }
 
-int
-TLSSocket_read(TLSSocket self, uint8_t* buf, int size)
+static int
+tlsSocket_read(TLSSocket self, uint8_t* buf, int size)
 {
     TLSHandshakeState initialState = progressInitialHandshake(self);
     if (initialState != TLS_HANDSHAKE_COMPLETE)
@@ -2477,8 +2482,8 @@ TLSSocket_read(TLSSocket self, uint8_t* buf, int size)
     return len;
 }
 
-int
-TLSSocket_write(TLSSocket self, uint8_t* buf, int size)
+static int
+tlsSocket_write(TLSSocket self, uint8_t* buf, int size)
 {
     TLSHandshakeState initialState = progressInitialHandshake(self);
     if (initialState != TLS_HANDSHAKE_COMPLETE)
@@ -2532,6 +2537,36 @@ TLSSocket_write(TLSSocket self, uint8_t* buf, int size)
     return len;
 }
 
+bool
+TLSSocket_tick(TLSSocket self)
+{
+    Semaphore_wait(self->ioMutex);
+    bool result = tlsSocket_tick(self);
+    Semaphore_post(self->ioMutex);
+
+    return result;
+}
+
+int
+TLSSocket_read(TLSSocket self, uint8_t* buf, int size)
+{
+    Semaphore_wait(self->ioMutex);
+    int result = tlsSocket_read(self, buf, size);
+    Semaphore_post(self->ioMutex);
+
+    return result;
+}
+
+int
+TLSSocket_write(TLSSocket self, uint8_t* buf, int size)
+{
+    Semaphore_wait(self->ioMutex);
+    int result = tlsSocket_write(self, buf, size);
+    Semaphore_post(self->ioMutex);
+
+    return result;
+}
+
 void
 TLSSocket_close(TLSSocket self)
 {
@@ -2557,6 +2592,7 @@ TLSSocket_close(TLSSocket self)
         GLOBAL_FREEMEM(self->peerCert);
 
     tlsCacheAccessorDestroy(self->cacheAccessor);
+    Semaphore_destroy(self->ioMutex);
     GLOBAL_FREEMEM(self);
 }
 

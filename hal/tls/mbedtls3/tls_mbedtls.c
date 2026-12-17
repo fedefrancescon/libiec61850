@@ -125,6 +125,9 @@ struct sTLSConfiguration
     /* minimum public key length in bits */
     int minKeyLengthInBits;
 
+    /* maximum time a renegotiation is allowed to take */
+    int renegotiationTimeoutInMs;
+
     TLSConfiguration_EventHandler eventHandler;
     void* eventHandlerParameter;
 
@@ -153,6 +156,9 @@ struct sTLSSocket
 {
     mbedtls_ssl_context ssl;
     Socket socket;
+    /* serializes the users of the ssl context: mbedtls contexts are not thread safe and the
+     * read, write and tick functions can be called from different threads */
+    Semaphore ioMutex;
     TLSHandshakeState initialHandshakeState;
     uint64_t initialHandshakeDeadline;
     mbedtls_ssl_config conf;
@@ -163,6 +169,8 @@ struct sTLSSocket
 
     /* time of last session renegotiation (used to calculate next renegotiation time) */
     uint64_t lastRenegotiationTime;
+    bool renegotiationInProgress;
+    uint64_t renegotiationStartTime;
 
     /* time of the last CRL update */
     uint64_t crlUpdated;
@@ -626,13 +634,17 @@ verifyCertificate(void* parameter, mbedtls_x509_crt* crt, int certificate_depth,
         /* Get the key size in bits of the public key from the certificate */
         size_t keyLengthBits = mbedtls_pk_get_bitlen(&crt->pk);
 
-        if (keyLengthBits < (size_t)(self->tlsConfig->minKeyLengthInBits))
+        /* Elliptic curve keys are smaller than RSA keys: minimum of 256 bits for ECDSA/ECKEY, configured minimum for the other key types */
+        mbedtls_pk_type_t crt_pk_type = mbedtls_pk_get_type(&crt->pk);
+        const size_t minKeyLengthInBits = (crt_pk_type == MBEDTLS_PK_ECDSA || crt_pk_type == MBEDTLS_PK_ECKEY) ? 256 : (size_t)(self->tlsConfig->minKeyLengthInBits);
+
+        if (keyLengthBits < minKeyLengthInBits)
         {
             *flags &= ~MBEDTLS_X509_BADCERT_BAD_KEY;
             raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INCIDENT, TLS_EVENT_CODE_ALM_INSUFFICIENT_KEY_LENGTH, "Alarm: insufficient key length", self);
             return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
         }
-        else if (keyLengthBits == (size_t)(self->tlsConfig->minKeyLengthInBits))
+        else if (keyLengthBits == minKeyLengthInBits)
         {
             *flags &= ~MBEDTLS_X509_BADCERT_BAD_KEY;
             raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_WARNING, TLS_EVENT_CODE_WRN_MIN_KEY_LENGTH, "Warning: minimum key length", self);
@@ -906,6 +918,7 @@ TLSConfiguration_create()
         self->minVersion = TLS_VERSION_TLS_1_2;
         self->maxVersion = TLS_VERSION_NOT_SELECTED;
         self->minKeyLengthInBits = 1024;
+        self->renegotiationTimeoutInMs = 10000; /* default: 10 seconds */
 
         self->renegotiationTimeInMs = -1; /* no automatic renegotiation */
 
@@ -1278,7 +1291,10 @@ TLSConfiguration_setRenegotiationTime(TLSConfiguration self, int timeInMs)
 void
 TLSConfiguration_setRenegotiationTimeout(TLSConfiguration self, int timeoutInMs)
 {
-    /* not supported */
+    if (timeoutInMs <= 0)
+        self->renegotiationTimeoutInMs = 0;
+    else
+        self->renegotiationTimeoutInMs = timeoutInMs;
 }
 
 static void
@@ -1605,6 +1621,9 @@ TLSSocket_create(Socket socket, TLSConfiguration configuration, bool storeClient
     if (self)
     {
         self->socket = socket;
+        self->ioMutex = Semaphore_create(1);
+        self->renegotiationInProgress = false;
+        self->renegotiationStartTime = 0;
         self->initialHandshakeState = TLS_HANDSHAKE_PENDING;
         self->tlsConfig = configuration;
         self->storePeerCert = storeClientCert;
@@ -1724,6 +1743,7 @@ TLSSocket_create(Socket socket, TLSConfiguration configuration, bool storeClient
                             if (configuration->configMutex)
                                 Semaphore_post(configuration->configMutex);
 
+                            Semaphore_destroy(self->ioMutex);
                             GLOBAL_FREEMEM(self);
                             return NULL;
                         }
@@ -1799,6 +1819,7 @@ completeInitialHandshake(TLSSocket self)
 
     self->lastRenegotiationTime = Hal_getMonotonicTimeInMs();
     self->lastActivityTime = self->lastRenegotiationTime;
+    self->renegotiationInProgress = false;
 
     /* create event that TLS session is established */
     {
@@ -1855,138 +1876,416 @@ TLSSocket_getPeerCertificate(TLSSocket self, int* certSize)
     return self->peerCert;
 }
 
+/* renego_status values: mbedtls 3.x keeps them in the internal header library/ssl_misc.h */
+#ifndef MBEDTLS_SSL_RENEGOTIATION_IN_PROGRESS
+#define MBEDTLS_SSL_RENEGOTIATION_IN_PROGRESS 1
+#endif
+#ifndef MBEDTLS_SSL_RENEGOTIATION_PENDING
+#define MBEDTLS_SSL_RENEGOTIATION_PENDING 3
+#endif
+
+static bool
+renegotiationTimedOut(TLSSocket self)
+{
+    if (self->tlsConfig->renegotiationTimeoutInMs <= 0)
+        return false;
+
+    if (self->renegotiationStartTime == 0)
+        return false;
+
+    uint64_t now = Hal_getMonotonicTimeInMs();
+    uint64_t elapsed = now - self->renegotiationStartTime;
+
+    return elapsed >= (uint64_t) self->tlsConfig->renegotiationTimeoutInMs;
+}
+
+static bool
+abortRenegotiationDueToTimeout(TLSSocket self)
+{
+    DEBUG_PRINT("TLS", "TLS renegotiation timed out after %d ms\n",
+        self->tlsConfig->renegotiationTimeoutInMs);
+
+    raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INCIDENT,
+        TLS_EVENT_CODE_ALM_RENEGOTIATION_TIMEOUT,
+        "Alarm: session renegotiation interval expired", self);
+
+    self->renegotiationInProgress = false;
+    self->renegotiationStartTime = 0;
+    self->handshakeInProgress = false;
+
+    int resetRet = mbedtls_ssl_session_reset(&(self->ssl));
+    if (resetRet != 0)
+    {
+        DEBUG_PRINT("TLS", "mbedtls_ssl_session_reset failed -> ret: -0x%X\n", -resetRet);
+    }
+
+    return false;
+}
+
+static bool
+tlsHandshakeCompleted(TLSSocket self)
+{
+#if defined(MBEDTLS_SSL_RENEGOTIATION)
+    if (self->ssl.MBEDTLS_PRIVATE(renego_status) == MBEDTLS_SSL_RENEGOTIATION_PENDING ||
+        self->ssl.MBEDTLS_PRIVATE(renego_status) == MBEDTLS_SSL_RENEGOTIATION_IN_PROGRESS)
+    {
+        return false;
+    }
+
+    return true;
+#else
+    return (mbedtls_ssl_is_handshake_over(&(self->ssl)) == 1);
+#endif
+}
+
+static bool
+completeServerRenegotiation(TLSSocket self)
+{
+    /* Renegotiation handshake completed successfully - now check certificate verification */
+    uint32_t flags = mbedtls_ssl_get_verify_result(&(self->ssl));
+
+    if (flags != 0)
+    {
+        /* Certificate validation failed - raise specific events for security logging */
+        DEBUG_PRINT("TLS", "Certificate verification failed after renegotiation (flags: 0x%x)\n", flags);
+
+        createSecurityEvents(self->tlsConfig, MBEDTLS_ERR_X509_CERT_VERIFY_FAILED, flags, self);
+
+        self->certValidationFailed = true;
+
+        raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_WARNING, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Alarm: TLS session renegotiation failed", self);
+
+        /* Do NOT reset session - connection should terminate cleanly to prevent multiple handshake attempts */
+        self->handshakeInProgress = false;
+        return false;
+    }
+
+    if (getTLSVersion(&(self->ssl)) < TLS_VERSION_TLS_1_2) {
+        raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_WARNING, TLS_EVENT_CODE_WRN_INSECURE_TLS_VERSION, "Warning: Insecure TLS version", self);
+    }
+
+    DEBUG_PRINT("TLS", "TLSSocket_performHandshake Success\n");
+    self->handshakeInProgress = false;
+    return true;
+}
+
+static bool
+performHandshakeAsServer(TLSSocket self)
+{
+    if (self->handshakeInProgress)
+    {
+        if (tlsHandshakeCompleted(self))
+        {
+            return completeServerRenegotiation(self);
+        }
+
+        /* Handshake progresses implicitly via mbedtls read/write calls.
+         * TLSSocket_tick can check the renegotiation timeout for idle
+         * connections. */
+        return true;
+    }
+
+    /* Start a new renegotiation - this sends HelloRequest to the peer */
+    self->handshakeInProgress = true;
+    int ret = mbedtls_ssl_renegotiate(&(self->ssl));
+
+    if (ret == 0)
+    {
+        return completeServerRenegotiation(self);
+    }
+
+    if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
+        ret == MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS || ret == MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS)
+    {
+        /* Renegotiation handshake will continue during future read/write calls */
+        return true;
+    }
+
+    DEBUG_PRINT("TLS", "TLSSocket_performHandshake failed -> ret=%i\n", ret);
+
+    raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_WARNING, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Alarm: TLS session renegotiation failed", self);
+
+    /* mbedtls_ssl_renegotiate mandates to reset the ssl session in case of errors */
+    int reset = mbedtls_ssl_session_reset(&(self->ssl));
+    if (reset != 0) {
+        DEBUG_PRINT("TLS", "mbedtls_ssl_session_reset failed -> ret: -0x%X\n", -reset);
+    }
+
+    self->handshakeInProgress = false;
+
+    return false;
+}
+
+static bool
+performHandshakeAsClient(TLSSocket self)
+{
+    self->handshakeInProgress = true;
+
+    int ret = mbedtls_ssl_renegotiate(&(self->ssl));
+
+    while (ret == 0 || ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
+        ret == MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS || ret == MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS)
+    {
+        if (ret == 0)
+        {
+            /* Renegotiation handshake completed successfully - now check certificate verification */
+            uint32_t flags = mbedtls_ssl_get_verify_result(&(self->ssl));
+
+            if (flags != 0)
+            {
+                /* Certificate validation failed - raise specific events for security logging */
+                DEBUG_PRINT("TLS", "Certificate verification failed after renegotiation (flags: 0x%x)\n", flags);
+
+                createSecurityEvents(self->tlsConfig, MBEDTLS_ERR_X509_CERT_VERIFY_FAILED, flags, self);
+
+                self->certValidationFailed = true;
+
+                raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_WARNING, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Alarm: TLS session renegotiation failed", self);
+
+                /* Do NOT reset session - connection should terminate cleanly to prevent multiple handshake attempts */
+
+                self->handshakeInProgress = false;
+                return false;
+            }
+
+            if (getTLSVersion(&(self->ssl)) < TLS_VERSION_TLS_1_2) {
+                raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_WARNING, TLS_EVENT_CODE_WRN_INSECURE_TLS_VERSION, "Warning: Insecure TLS version", self);
+            }
+
+            DEBUG_PRINT("TLS", "TLSSocket_performHandshake Success -> ret=%i\n", ret);
+
+            self->handshakeInProgress = false;
+            return true;
+        }
+
+        if (renegotiationTimedOut(self))
+        {
+            self->handshakeInProgress = false;
+            return abortRenegotiationDueToTimeout(self);
+        }
+
+        ret = mbedtls_ssl_renegotiate(&(self->ssl));
+    }
+
+    if (renegotiationTimedOut(self))
+    {
+        self->handshakeInProgress = false;
+        return abortRenegotiationDueToTimeout(self);
+    }
+
+    DEBUG_PRINT("TLS", "TLSSocket_performHandshake failed -> ret=%i\n", ret);
+
+    raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_WARNING, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Alarm: TLS session renegotiation failed", self);
+
+    /* mbedtls_ssl_renegotiate mandates to reset the ssl session in case of errors */
+    ret = mbedtls_ssl_session_reset(&(self->ssl));
+    if (ret != 0) {
+        DEBUG_PRINT("TLS", "mbedtls_ssl_session_reset failed -> ret: -0x%X\n", -ret);
+    }
+
+    self->handshakeInProgress = false;
+
+    return false;
+}
+
 bool
 TLSSocket_performHandshake(TLSSocket self)
 {
     if (self->initialHandshakeState != TLS_HANDSHAKE_COMPLETE)
         return progressInitialHandshake(self) != TLS_HANDSHAKE_FAILED;
 
-    int ret = mbedtls_ssl_renegotiate(&(self->ssl));
-
-    if (ret == 0 || ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
-        ret == MBEDTLS_ERR_SSL_ASYNC_IN_PROGRESS || ret == MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS)
+    if (mbedtls_ssl_conf_get_endpoint(&(self->conf)) == MBEDTLS_SSL_IS_CLIENT)
     {
-        return true;
+        DEBUG_PRINT("TLS", "Starting TLS renegotiation as client\n");
+        return performHandshakeAsClient(self);
     }
     else
     {
-        DEBUG_PRINT("TLS", "TLSSocket_performHandshake failed -> ret=%i\n", ret);
-
-        raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INFO, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION,
-                           "Alarm: Renegotiation failed", self);
-
-        /* mbedtls_ssl_renegotiate mandates to reset the ssl session in case of errors */
-        ret = mbedtls_ssl_session_reset(&(self->ssl));
-        if (ret != 0)
-        {
-            DEBUG_PRINT("TLS", "mbedtls_ssl_session_reset failed -> ret: -0x%X\n", -ret);
-        }
-
-        return false;
+        DEBUG_PRINT("TLS", "Starting TLS renegotiation as server\n");
+        return performHandshakeAsServer(self);
     }
 }
 
 static void
 checkForCRLUpdate(TLSSocket self)
 {
-    bool changed = false;
-
     if (self->tlsConfig->configMutex)
         Semaphore_wait(self->tlsConfig->configMutex);
 
-    changed = (self->crlUpdated != self->tlsConfig->crlUpdated);
-
-    if (changed)
+    if (self->crlUpdated == self->tlsConfig->crlUpdated)
     {
-        DEBUG_PRINT("TLS", "CRL updated -> refresh CA chain\n");
-
-        mbedtls_ssl_conf_ca_chain(&(self->conf), &(self->tlsConfig->cacerts), &(self->tlsConfig->crl));
-
-        self->crlUpdated = self->tlsConfig->crlUpdated;
-
-        /* IEC TS 62351-100-3 Conformance test 6.2.6 requires that upon CRL update a TLS renegotiation should occur */
-        self->lastRenegotiationTime = 0;
+        if (self->tlsConfig->configMutex)
+            Semaphore_post(self->tlsConfig->configMutex);
+        return;
     }
+
+    DEBUG_PRINT("TLS", "CRL updated -> refresh CA chain\n");
+
+    mbedtls_ssl_conf_ca_chain(&(self->conf), &(self->tlsConfig->cacerts), &(self->tlsConfig->crl));
+
+    self->crlUpdated = self->tlsConfig->crlUpdated;
 
     if (self->tlsConfig->configMutex)
         Semaphore_post(self->tlsConfig->configMutex);
+
+    /* IEC TS 62351-100-3 Conformance test 6.2.6 requires that upon CRL update a TLS renegotiation should occur */
+    self->lastRenegotiationTime = 0;
 }
 
 /* true = renegotiation is not needed or it is successfull, false = Failed */
 static bool
 startRenegotiationIfRequired(TLSSocket self)
 {
+    if (self->renegotiationInProgress)
+    {
+        if (renegotiationTimedOut(self))
+            return abortRenegotiationDueToTimeout(self);
+
+        if (mbedtls_ssl_conf_get_endpoint(&(self->conf)) == MBEDTLS_SSL_IS_SERVER)
+        {
+            if (tlsHandshakeCompleted(self))
+            {
+                if (completeServerRenegotiation(self) == false)
+                {
+                    DEBUG_PRINT("TLS", " renegotiation failed (server completion)\n");
+                    self->renegotiationInProgress = false;
+                    self->renegotiationStartTime = 0;
+                    return false;
+                }
+
+                raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INFO, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Info: session renegotiation completed (server)", self);
+                self->renegotiationInProgress = false;
+                self->renegotiationStartTime = 0;
+                self->lastRenegotiationTime = Hal_getMonotonicTimeInMs();
+            }
+
+            /* Server-side renegotiation is driven via TLSSocket_read/write or
+             * TLSSocket_tick (periodic call from the connection loop). */
+            return true;
+        }
+
+        bool handshakeOk = TLSSocket_performHandshake(self);
+
+        if (handshakeOk == false)
+        {
+            DEBUG_PRINT("TLS", " renegotiation failed during progress\n");
+            self->renegotiationInProgress = false;
+            self->renegotiationStartTime = 0;
+            self->handshakeInProgress = false;
+            return false;
+        }
+
+        if (tlsHandshakeCompleted(self))
+        {
+            raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INFO, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Info: session renegotiation completed (client)", self);
+            self->renegotiationInProgress = false;
+            self->renegotiationStartTime = 0;
+            self->lastRenegotiationTime = Hal_getMonotonicTimeInMs();
+            self->handshakeInProgress = false;
+        }
+
+        return true;
+    }
+
     if (self->tlsConfig->renegotiationTimeInMs <= 0)
         return true;
 
-    if (self->lastRenegotiationTime == UINT64_MAX)
+    /* TLS 1.3 has no session renegotiation */
+    if (getTLSVersion(&(self->ssl)) == TLS_VERSION_TLS_1_3)
         return true;
 
-    if (TLSConnection_getTLSVersion((TLSConnection)(self)) == TLS_VERSION_TLS_1_3)
+    uint64_t now = Hal_getMonotonicTimeInMs();
+
+    if (now <= self->lastRenegotiationTime + self->tlsConfig->renegotiationTimeInMs)
+        return true;
+
+    raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INFO, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Info: session renegotiation started", self);
+
+    /* Reset certificate validation failure flag and cached flags when starting a new renegotiation */
+    self->certValidationFailed = false;
+    self->lastCertVerifyFlags = 0;
+
+    self->renegotiationInProgress = true;
+    self->renegotiationStartTime = now;
+
+    bool handshakeOk = TLSSocket_performHandshake(self);
+
+    if (handshakeOk == false)
     {
-        self->lastRenegotiationTime = UINT64_MAX;
-        DEBUG_PRINT("TLS", "renegotiation not allowed for TLS 1.3\n");
-        return true;
-    }
-
-    if (Hal_getMonotonicTimeInMs() <= self->lastRenegotiationTime + self->tlsConfig->renegotiationTimeInMs)
-        return true;
-
-    raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INFO, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION,
-                       "Info: session renegotiation started", self);
-
-    if (TLSSocket_performHandshake(self) == false)
-    {
-        DEBUG_PRINT("TLS", "renegotiation failed\n");
+        DEBUG_PRINT("TLS", " renegotiation failed\n");
+        self->renegotiationStartTime = 0;
+        self->renegotiationInProgress = false;
+        self->handshakeInProgress = false;
         return false;
     }
 
-    DEBUG_PRINT("TLS", "started renegotiation\n");
-    self->lastRenegotiationTime = Hal_getMonotonicTimeInMs();
+    if (mbedtls_ssl_conf_get_endpoint(&(self->conf)) == MBEDTLS_SSL_IS_CLIENT || tlsHandshakeCompleted(self))
+    {
+        self->renegotiationInProgress = false;
+        self->renegotiationStartTime = 0;
+        self->lastRenegotiationTime = Hal_getMonotonicTimeInMs();
+        raiseSecurityEvent(self->tlsConfig, TLS_SEC_EVT_INFO, TLS_EVENT_CODE_INF_SESSION_RENEGOTIATION, "Info: session renegotiation completed", self);
+        self->handshakeInProgress = false;
+    }
+    else
+    {
+        DEBUG_PRINT("TLS", " renegotiation in progress (server wait)\n");
+    }
 
     return true;
 }
 
-bool
-TLSSocket_tick(TLSSocket self)
+static bool
+tlsSocket_tick(TLSSocket self)
 {
     if (self->initialHandshakeState != TLS_HANDSHAKE_COMPLETE)
         return progressInitialHandshake(self) != TLS_HANDSHAKE_FAILED;
 
     checkForCRLUpdate(self);
 
-    /* Only initiate a new renegotiation when the connection is truly idle:
-     * no TLSSocket_read/write has occurred for at least a full renegotiation
-     * interval.  Polled connections drive renegotiation through those paths;
-     * the full-interval idle check prevents duplicate initiations. */
-    if (self->tlsConfig->renegotiationTimeInMs > 0)
+#if defined(MBEDTLS_SSL_RENEGOTIATION)
+    /*
+     * When the server sends a HelloRequest the client's mbedtls_ssl_read sets
+     * renego_status = RENEGOTIATION_PENDING and returns WANT_READ.  Without
+     * this check the renegotiation would only advance the next time the client
+     * happens to call TLSSocket_write (e.g. when TEST-FR fires), which can be
+     * tens of seconds later.  Drive it forward here so it completes within one
+     * tick period (~100 ms) instead.
+     */
+    if (mbedtls_ssl_conf_get_endpoint(&(self->conf)) == MBEDTLS_SSL_IS_CLIENT &&
+        self->ssl.MBEDTLS_PRIVATE(renego_status) == MBEDTLS_SSL_RENEGOTIATION_PENDING)
     {
-        uint64_t now = Hal_getMonotonicTimeInMs();
-        if (now - self->lastActivityTime >= (uint64_t)self->tlsConfig->renegotiationTimeInMs)
-        {
-            if (startRenegotiationIfRequired(self) == false)
-                return false;
-        }
+        if (TLSSocket_performHandshake(self) == false)
+            return false;
     }
+#endif /* MBEDTLS_SSL_RENEGOTIATION */
+
+    if (startRenegotiationIfRequired(self) == false)
+        return false;
 
     return true;
 }
 
-int
-TLSSocket_read(TLSSocket self, uint8_t* buf, int size)
+static int
+tlsSocket_read(TLSSocket self, uint8_t* buf, int size)
 {
     TLSHandshakeState initialState = progressInitialHandshake(self);
     if (initialState != TLS_HANDSHAKE_COMPLETE)
         return initialState == TLS_HANDSHAKE_FAILED ? -1 : 0;
 
-    if (self->handshakeInProgress) {
-        /* Avoid reading data while handshake is in progress */
-        return 0;
-    }
-
     self->lastActivityTime = Hal_getMonotonicTimeInMs();
 
     checkForCRLUpdate(self);
+
+    if (self->renegotiationInProgress)
+    {
+        if (renegotiationTimedOut(self))
+        {
+            abortRenegotiationDueToTimeout(self);
+
+            return -1;
+        }
+    }
 
     if (startRenegotiationIfRequired(self) == false) {
         return -1;
@@ -2067,8 +2366,8 @@ TLSSocket_read(TLSSocket self, uint8_t* buf, int size)
     return len;
 }
 
-int
-TLSSocket_write(TLSSocket self, uint8_t* buf, int size)
+static int
+tlsSocket_write(TLSSocket self, uint8_t* buf, int size)
 {
     TLSHandshakeState initialState = progressInitialHandshake(self);
     if (initialState != TLS_HANDSHAKE_COMPLETE)
@@ -2076,14 +2375,19 @@ TLSSocket_write(TLSSocket self, uint8_t* buf, int size)
 
     int len = 0;
 
-    if (self->handshakeInProgress) {
-        /* Avoid writing data while handshake is in progress */
-        return 0;
-    }
-
     self->lastActivityTime = Hal_getMonotonicTimeInMs();
 
     checkForCRLUpdate(self);
+
+    if (self->renegotiationInProgress)
+    {
+        if (renegotiationTimedOut(self))
+        {
+            abortRenegotiationDueToTimeout(self);
+
+            return -1;
+        }
+    }
 
     if (startRenegotiationIfRequired(self) == false)
     {
@@ -2117,6 +2421,36 @@ TLSSocket_write(TLSSocket self, uint8_t* buf, int size)
     return len;
 }
 
+bool
+TLSSocket_tick(TLSSocket self)
+{
+    Semaphore_wait(self->ioMutex);
+    bool result = tlsSocket_tick(self);
+    Semaphore_post(self->ioMutex);
+
+    return result;
+}
+
+int
+TLSSocket_read(TLSSocket self, uint8_t* buf, int size)
+{
+    Semaphore_wait(self->ioMutex);
+    int result = tlsSocket_read(self, buf, size);
+    Semaphore_post(self->ioMutex);
+
+    return result;
+}
+
+int
+TLSSocket_write(TLSSocket self, uint8_t* buf, int size)
+{
+    Semaphore_wait(self->ioMutex);
+    int result = tlsSocket_write(self, buf, size);
+    Semaphore_post(self->ioMutex);
+
+    return result;
+}
+
 void
 TLSSocket_close(TLSSocket self)
 {
@@ -2142,6 +2476,7 @@ TLSSocket_close(TLSSocket self)
         GLOBAL_FREEMEM(self->peerCert);
 
     tlsCacheAccessorDestroy(self->cacheAccessor);
+    Semaphore_destroy(self->ioMutex);
     GLOBAL_FREEMEM(self);
 }
 
